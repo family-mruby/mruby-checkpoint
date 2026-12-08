@@ -60,26 +60,6 @@
 #include <mruby/gc.h>
 #include "task.h"
 
-/* mruby-task with mruby-fiber (f56d44ecc): Fiber.current inside a Task (as
-   Enumerator#next does) makes a Fiber whose context is the one embedded in
-   the Task's struct, and mrb_close frees a Fiber's context, that is, an
-   address inside the Task (free(): invalid pointer at the end of such a run,
-   with checkpoints or without). Such a Fiber is let go of its context
-   before the state is closed. */
-static int
-detach_cb(mrb_state *mrb, struct RBasic *obj, void *ud)
-{
-  (void)ud;
-  if (obj->tt != MRB_TT_FIBER) return MRB_EACH_OBJ_OK;
-  struct RFiber *f = (struct RFiber*)obj;
-  for (int q = 0; f->cxt && q < 4; q++) {
-    for (mrb_task *t = mrb->task.queues[q]; t; t = t->next) {
-      if (f->cxt == &t->c) { f->cxt = NULL; break; }
-    }
-  }
-  return MRB_EACH_OBJ_OK;
-}
-
 static long work_blocks;   /* work areas given out and not yet back (work_realloc) */
 
 /* closes the state; the work areas must be back to what they were when it
@@ -88,7 +68,6 @@ static long work_blocks;   /* work areas given out and not yet back (work_reallo
 static void
 close_state(mrb_state *mrb, long work_at_open)
 {
-  mrb_objspace_each_objects(mrb, detach_cb, NULL);
   mrb_close(mrb);
   if (work_blocks != work_at_open) {
     fprintf(stderr, "checkpoint: %ld work area(s) of a dump or restore not given back\n",

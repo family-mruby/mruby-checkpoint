@@ -86,7 +86,6 @@ MRB_API mrb_value mrb_task_run(mrb_state *mrb);
 MRB_API void mrb_tick(mrb_state *mrb);
 #include "task.h"
 #include <mruby/gc.h>
-static struct mrb_context *task_context(struct mrb_task *t) { return &t->c; }
 
 /* ---- options and the schedule ---- */
 
@@ -279,31 +278,9 @@ static uint16_t open_atexit;   /* atexit entries mrb_open made (the gems' finals
 static mrb_ccontext *prog_cxt;   /* the compile context of the program, while it runs */
 static mrb_state *prog_cxt_mrb;
 
-/* mruby-task with mruby-fiber (f56d44ecc): Fiber.current inside a Task makes
-   a Fiber whose context is the one embedded in the Task's struct, and
-   mrb_close frees a Fiber's context: it frees an address inside the Task
-   (seen with Enumerator#next in a Task, at the end of any such run). Such a
-   Fiber is let go of its context before the state is closed. This tool
-   closes states in the middle of the program (each hop), where the run
-   without checkpoints closes only at the end. */
-static int
-detach_cb(mrb_state *mrb, struct RBasic *obj, void *ud)
-{
-  (void)ud;
-  if (obj->tt != MRB_TT_FIBER) return MRB_EACH_OBJ_OK;
-  struct RFiber *f = (struct RFiber*)obj;
-  for (int q = 0; f->cxt && q < 4; q++) {
-    for (struct mrb_task *t = mrb->task.queues[q]; t; t = t->next) {
-      if (f->cxt == task_context(t)) { f->cxt = NULL; break; }
-    }
-  }
-  return MRB_EACH_OBJ_OK;
-}
-
 static void
 close_state(mrb_state *mrb)
 {
-  mrb_objspace_each_objects(mrb, detach_cb, NULL);
   mrb_close(mrb);
 }
 
