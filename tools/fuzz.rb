@@ -241,10 +241,24 @@ end
 # as --quantum N does for every file, the reference run alike.
 NEEDS_CLOCK = { 'mruby-task/task.rb' => 2000 }.freeze
 
+# Test files that do not end when the program is a Task (--as-task), with or
+# without checkpoints: the reference run itself waits forever. They run in
+# the top-level shape only.
+NOT_AS_TASK = {
+  # drives the scheduler from the program (TaskTest.run_once) until a Task
+  # sleeps; inside a Task that scheduler is the one running the program
+  'mruby-task/proc_set_stack.rb' => 'drives the scheduler itself (TaskTest.run_once)',
+}.freeze
+
 def run_file(gem, file, opts, excl)
   name = label(gem, file)
   res = { name: name, gem: gem, file: file, runs: [], counts: Hash.new(0), mismatches: [],
           expected: [] }
+  if opts[:as_task] && NOT_AS_TASK[name]
+    res[:skipped] = NOT_AS_TASK[name]
+    res[:ref32_same] = true
+    return res
+  end
   Dir.mktmpdir('ckfuzz') do |dir|
     common = ['--gem', gem, '--tmp', dir]
     common << '--as-task' if opts[:as_task]
@@ -363,6 +377,8 @@ failed.each do |r|
 end
 diff32 = results.reject { |r| r[:ref32_same] }
 puts "reference 32-bit differs from 64-bit: #{diff32.map { |r| r[:name] }.join(' ')}" unless diff32.empty?
+skipped = results.select { |r| r[:skipped] }
+puts "not run as a Task: #{skipped.map { |r| "#{r[:name]} (#{r[:skipped]})" }.join(', ')}" unless skipped.empty?
 
 if opts[:json]
   File.write(opts[:json], JSON.pretty_generate(results.map { |r|
