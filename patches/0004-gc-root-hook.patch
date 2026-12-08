@@ -1,6 +1,6 @@
 --- a/include/mruby.h
 +++ b/include/mruby.h
-@@ -379,6 +379,10 @@
+@@ -527,6 +527,10 @@
       it lives where the state does (the VM's own memory). */
    void (*safepoint_hook)(mrb_state *mrb);
  
@@ -13,7 +13,7 @@
    struct RObject *nomem_err;              /* pre-allocated NoMemoryError */
 --- a/src/gc.c
 +++ b/src/gc.c
-@@ -1206,6 +1206,13 @@
+@@ -1494,6 +1494,13 @@
    obj->tt = MRB_TT_FREE;
  }
  
@@ -27,7 +27,7 @@
  static void
  root_scan_phase(mrb_state *mrb, mrb_gc *gc)
  {
-@@ -1260,6 +1267,7 @@
+@@ -1552,6 +1559,7 @@
    /* mark tasks - calls into task.c to mark all task queues */
    mrb_task_mark_all(mrb);
  #endif

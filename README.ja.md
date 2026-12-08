@@ -6,8 +6,8 @@ mruby の VM の実行状態 (ヒープ・callinfo・VM スタック) を、動�
 書き出し、別の `mrb_state`・別のプロセス・別のアーキテクチャ (64bit / 32bit)・
 別の VM 実装 (SabiRuby) で続きから動かす原理検証。
 
-- mruby は `vendor/mruby` (submodule)。Family mruby が使っている版 (`f56d44ecc`) に
-  合わせてある。
+- mruby は `vendor/mruby` (submodule)。Family mruby が使っている版 (`f601369b9`、2026-12-08 から)
+  に合わせてある。イメージの形式の版は 2 (`doc/format_v1.md` §17)。
 - 計画は `doc/plan.md`、段ごとの指示は `doc/instruction_pN.md`、経過は `doc/report/`。
 
 ## mruby への patch (gem だけでは動かない)
@@ -17,10 +17,9 @@ gem `mrbgems/mruby-checkpoint` は、mruby の本体に次の patch を当てた
 
 | patch | 変える所 | 何のため |
 |---|---|---|
-| `0001-vm-safepoint-hook.patch` | `src/vm.c` | セーフポイントの hook。命令の境目の判定 (`RETURN_IF_TASK_STOPPED`) の遅い側から呼び、hook が呼び出しの表を動かしたらフレームを取り直す。ルートのコンテキスト (抜ける Task が無い) で立った切り替えの要求はそこで下ろし、続く命令が遅い側を通り続けないようにする |
+| `0001-vm-safepoint-hook.patch` | `include/mruby.h`、`src/vm.c` | セーフポイントの hook。Task の切り替えの確かめ (`RETURN_IF_TASK_STOPPED`: 飛び・メソッドとブロックの入口・C の関数の戻り) の遅い側から、今のコンテキストに C から入ったフレームが無いときに呼び、hook が呼び出しの表を動かしたらフレームを取り直す。ルートのコンテキスト (抜ける Task が無い) で立った切り替えの要求はそこで下ろし、続く命令が遅い側を通り続けないようにする |
 | `0002-task-switch-requests.patch` | `include/mruby.h`、mruby-task | スケジューラが切り替えを要求した回数を数える (外からの停止と `Task.pass` が重なっても失わない) |
-| `0003-vm-return-target-class.patch` | `src/vm.c`、`include/mruby.h` | `OP_RETURN` の古い判定を消す。上流の mruby/mruby#7731 で取り込まれたので、それ以降の mruby では要らない |
-| `0004-gc-root-hook.patch` | `src/gc.c` | root をなめる最後に呼ぶ hook。基準の固定の表 (`mrb_checkpoint_set_table`、`doc/format_v1.md` 8.1) を使うとき、gem は基準のオブジェクトを隠した Array でなくアドレスの配列で生かしておく |
+| `0004-gc-root-hook.patch` | `include/mruby.h`、`src/gc.c` | root をなめる最後に呼ぶ hook。基準の固定の表 (`mrb_checkpoint_set_table`、`doc/format_v1.md` 8.1) を使うとき、gem は基準のオブジェクトを隠した Array でなくアドレスの配列で生かしておく |
 
 ## 使い方
 

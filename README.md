@@ -9,7 +9,8 @@ VM implementation ([SabiRuby](https://github.com/sabiruby/sabiruby), in Rust).
 
 This is a proof of concept, developed for [Family mruby](https://github.com/family-mruby).
 
-- mruby is `vendor/mruby` (a submodule), pinned to the revision Family mruby uses (`f56d44ecc`).
+- mruby is `vendor/mruby` (a submodule), pinned to the revision Family mruby uses (`f601369b9`,
+  since 2026-12-08; the images are format version 2, `doc/format_v1.md` section 17).
 - The design notes, phase instructions and reports under `doc/` are written in Japanese
   (`doc/plan.md`, `doc/instruction_pN.md`, `doc/report/`). The image format is `doc/format_v1.md`.
 
@@ -20,10 +21,9 @@ The gem `mrbgems/mruby-checkpoint` works with an mruby that has these patches ap
 
 | Patch | Touches | Purpose |
 |---|---|---|
-| `0001-vm-safepoint-hook.patch` | `src/vm.c` | A safe-point hook, called from the slow path of the per-instruction check (`RETURN_IF_TASK_STOPPED`). The VM reloads its frame afterwards, since the hook may move the call-info stack. A switch request raised while the root context runs (no task to leave) is dropped there, so it does not keep the following instructions on the slow path. |
+| `0001-vm-safepoint-hook.patch` | `include/mruby.h`, `src/vm.c` | A safe-point hook, called from the slow path of the task-switch check (`RETURN_IF_TASK_STOPPED`: a taken jump, the entry of a method or a block, the return of a C function), where no frame of the current context was entered from C. The VM reloads its frame afterwards, since the hook may move the call-info stack. A switch request raised while the root context runs (no task to leave) is dropped there, so it does not keep the following instructions on the slow path. |
 | `0002-task-switch-requests.patch` | `include/mruby.h`, mruby-task | The scheduler counts its switch requests, so an external checkpoint request never swallows one (e.g. a `Task.pass`). |
-| `0003-vm-return-target-class.patch` | `src/vm.c`, `include/mruby.h` | Removes a stale test in `OP_RETURN`. Merged upstream as mruby/mruby#7731; not needed with later mruby. |
-| `0004-gc-root-hook.patch` | `src/gc.c` | A root hook at the end of every root scan. With a fixed table of the baseline (`mrb_checkpoint_set_table`, `doc/format_v1.md` 8.1) the gem keeps the baseline's objects alive as an array of addresses instead of a hidden Array. |
+| `0004-gc-root-hook.patch` | `include/mruby.h`, `src/gc.c` | A root hook at the end of every root scan. With a fixed table of the baseline (`mrb_checkpoint_set_table`, `doc/format_v1.md` 8.1) the gem keeps the baseline's objects alive as an array of addresses instead of a hidden Array. |
 
 ## Usage
 

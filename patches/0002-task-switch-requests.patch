@@ -1,9 +1,9 @@
 --- a/include/mruby.h
 +++ b/include/mruby.h
-@@ -296,6 +296,15 @@
-   uint8_t irq_nesting;              /* Depth counter for scheduler-IRQ exclusion */
-   mrb_bool loop_running;            /* Active mrb_task_run loop flag */
-   mrb_bool exception_as_result;     /* Return unhandled task exceptions as values */
+@@ -385,6 +385,15 @@
+   void (*trace_hook)(struct mrb_state *mrb, const struct mrb_task *t, int event, void *ud); /* Task trace hook */
+   void *trace_hook_ud;                /* Opaque argument for trace_hook */
+ #endif
 +  volatile uint32_t switch_requests; /* Count of the scheduler's switch requests
 +                                        made on the VM's own thread (it changes
 +                                        whenever the scheduler sets switching;
@@ -18,7 +18,7 @@
  
 --- a/mrbgems/mruby-task/include/task.h
 +++ b/mrbgems/mruby-task/include/task.h
-@@ -164,6 +164,23 @@
+@@ -222,6 +222,23 @@
  #define wakeup_tick_ (mrb->task.wakeup_tick)
  #define switching_   (mrb->task.switching)
  
@@ -39,14 +39,14 @@
 +#define task_switch_requests(mrb) \
 +  ((uint32_t)((mrb)->task.switch_requests + (mrb)->task.switch_requests_async))
 +
- /* Recover the mrb_task that owns the current mruby context */
- #define MRB2TASK(mrb) ((mrb_task *)((uint8_t *)(mrb)->c - offsetof(mrb_task, c)))
- 
+ /* Recover the mrb_task that owns a context. The context must be a task's
+    own, not a fiber's: mrb->c is a fiber's while a task runs a fiber, so the
+    running task is read through mrb_task_running() rather than this. */
 --- a/mrbgems/mruby-task/src/task.c
 +++ b/mrbgems/mruby-task/src/task.c
-@@ -344,11 +344,13 @@
-       curr->wait.join = NULL;
+@@ -485,11 +485,13 @@
        mrb_task_q_insert(mrb, curr);
+       MRB_TASK_TRACE(mrb, curr, MRB_TASK_TRACE_STATE);
        /* If a higher-priority waiter is resumed from task context,
 -       * request a context switch after leaving the critical section. */
 -      if (mrb->c != mrb->root_c && !switching_) {
@@ -54,14 +54,14 @@
 +       * (Asked even when switching is set already, so that the request
 +       * is counted.) */
 +      if (mrb->c != mrb->root_c) {
-         mrb_task *running = MRB2TASK(mrb);
-         if (curr->priority < running->priority) {
+         mrb_task *running = mrb_task_running(mrb);
+         if (running && curr->priority < running->priority) {
 -          switching_ = TRUE;
 +          task_request_switch(mrb);
          }
        }
      }
-@@ -504,7 +506,7 @@
+@@ -686,7 +688,7 @@
    if (t && t->status == MRB_TASK_STATUS_RUNNING && t->timeslice > 0) {
      t->timeslice--;
      if (t->timeslice == 0) {
@@ -69,8 +69,8 @@
 +      task_request_switch(mrb);  /* Trigger context switch */
      }
    }
- 
-@@ -546,7 +548,7 @@
+ #endif
+@@ -729,7 +731,7 @@
            }
            curr->reason = MRB_TASK_REASON_NONE;
            mrb_task_q_insert(mrb, curr);
@@ -79,7 +79,7 @@
          }
          else if (next_wakeup == UINT32_MAX ||
                   (int32_t)(curr_wakeup - next_wakeup) < 0) {
-@@ -761,7 +763,7 @@
+@@ -977,7 +979,7 @@
    mrb_task_excl_exit(mrb);
  
    /* Trigger context switch */
@@ -88,7 +88,7 @@
  }
  
  static void
-@@ -794,7 +796,7 @@
+@@ -1016,7 +1018,7 @@
      t->status = MRB_TASK_STATUS_SUSPENDED;
      mrb_task_q_insert(mrb, t);
      mrb_task_excl_exit(mrb);
@@ -97,7 +97,7 @@
      return mrb_nil_value();
    }
  
-@@ -863,7 +865,7 @@
+@@ -1103,7 +1105,7 @@
  
    if (q_ready_ && q_ready_->status == MRB_TASK_STATUS_RUNNING) {
      if (t->priority < q_ready_->priority) {
@@ -106,7 +106,7 @@
      }
    }
  
-@@ -1006,7 +1008,7 @@
+@@ -1249,7 +1251,7 @@
      }
  
      /* In task context - trigger context switch */
@@ -115,7 +115,16 @@
    }
  
    return mrb_nil_value();
-@@ -1300,7 +1302,7 @@
+@@ -1516,7 +1518,7 @@
+   uint8_t old = t->raise_mode;
+   t->raise_mode = mode;
+   /* a held raise now free to come is taken at the next switch */
+-  if (t->raise && mode == MRB_TASK_RAISE_IMMEDIATE) switching_ = TRUE;
++  if (t->raise && mode == MRB_TASK_RAISE_IMMEDIATE) task_request_switch(mrb);
+   return old;
+ }
+ 
+@@ -1654,7 +1656,7 @@
    mrb_task_excl_exit(mrb);
  
    /* Trigger context switch */
@@ -124,8 +133,8 @@
  
    return t->result;
  }
-@@ -1472,7 +1474,7 @@
-   task_change_state(mrb, t, MRB_TASK_STATUS_SUSPENDED);
+@@ -1880,7 +1882,7 @@
+   MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
  
    if (need_switch) {
 -    switching_ = TRUE;
@@ -133,7 +142,7 @@
    }
  }
  
-@@ -1508,7 +1510,7 @@
+@@ -1917,7 +1919,7 @@
    if (target_status == MRB_TASK_STATUS_READY && q_ready_ &&
        q_ready_->status == MRB_TASK_STATUS_RUNNING) {
      if (t->priority < q_ready_->priority) {
@@ -142,7 +151,7 @@
      }
    }
  
-@@ -1570,7 +1572,7 @@
+@@ -1982,7 +1984,7 @@
  
    /* If terminating self, trigger context switch */
    if (was_running) {
@@ -153,16 +162,16 @@
  
 --- a/mrbgems/mruby-task/src/task_queue.c
 +++ b/mrbgems/mruby-task/src/task_queue.c
-@@ -43,7 +43,7 @@
-       curr->wait.queue.target = NULL;
+@@ -45,7 +45,7 @@
        curr->wait.queue.wakeup_tick = UINT32_MAX;
        mrb_task_q_insert(mrb, curr);
+       MRB_TASK_TRACE(mrb, curr, MRB_TASK_TRACE_STATE);
 -      switching_ = TRUE;
 +      task_request_switch(mrb);
        break;
      }
      curr = next;
-@@ -72,7 +72,7 @@
+@@ -75,7 +75,7 @@
      curr = next;
    }
    if (woke_any) {
@@ -171,7 +180,7 @@
    }
    mrb_task_excl_exit(mrb);
  }
-@@ -218,7 +218,7 @@
+@@ -261,7 +261,7 @@
    }
    mrb_task_q_insert(mrb, current);
    mrb_task_excl_exit(mrb);
