@@ -479,7 +479,10 @@ module CheckpointImage
       iv = ->(list) { (list || []).each { |n, v| push_value(out, n.to_s.match?(/\A[A-Z]/) ? "::#{n}" : n.to_s, v) } }
       case o['kind']
       when 'object', 'random' then iv.(o['ivars'])
-      when 'array' then o['items'].each_with_index { |v, i| push_value(out, "[#{i}]", v) }
+      when 'string' then iv.(o['ivars'])
+      when 'array'
+        o['items'].each_with_index { |v, i| push_value(out, "[#{i}]", v) }
+        iv.(o['ivars'])
       when 'struct'
         o['items'].each_with_index { |v, i| push_value(out, "[#{i}]", v) }
         iv.(o['ivars'])
@@ -510,7 +513,12 @@ module CheckpointImage
       when 'proc'
         push_ref(out, 'upper', o['upper'])
         push_ref(out, o['env']['kind'] == 'env' ? 'env' : 'target_class', o['env']['ref']) if o['env']
-      when 'env' then (o['values'] || []).each_with_index { |v, i| push_value(out, "[#{i}]", v) }
+        iv.(o['ivars'])
+      when 'env'
+        (o['values'] || []).each_with_index { |v, i| push_value(out, "[#{i}]", v) }
+        push_value(out, '$svars', o['special_variables']) if o.key?('special_variables')
+      when 'fiber' then iv.(o['ivars'])
+      when 'special_variables' then o['slots'].each_with_index { |v, i| push_value(out, %w($_ $~)[i] || "[#{i}]", v) }
       when 'data' then iv.(o['ivars'])
       when 'break' then push_value(out, 'value', o['value'])
       when 'task'
@@ -578,6 +586,7 @@ module CheckpointImage
           refs << ['&block', f['block']] if f['block']
           refs << [f['env']['kind'] == 'env' ? 'env' : 'target_class', f['env']['ref']] if f['env']
           refs << ['proc', f['proc']] if f['proc']
+          refs << ['$svars', f['special_variables']] if f['special_variables']
           f['key'] = "#{c['key']}/#{k}:#{f['method'] || f['cfunc'] || '-'}"
           frames << [[k, ci], { 'key' => f['key'], 'kind' => 'frame', 'context' => c['id'], 'frame' => k, 'refs' => refs, 'temps' => temps }]
         end
@@ -589,6 +598,7 @@ module CheckpointImage
         push_value(refs, 'name', t['name'])
         push_value(refs, 'value', t['value'])
         refs << ['waits on', t['wait']['queue']] if t['wait'] && t['wait']['queue']
+        push_value(refs, 'raise', t['raise'])
         list << { 'key' => "task #{t['key']}", 'kind' => 'task', 'task' => t['id'], 'refs' => refs }
       end
       @ctxs.each do |c|

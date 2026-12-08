@@ -9,7 +9,7 @@
 **     the baseline (made objects are garbage by then; globals a probe sets
 **     are removed again);
 **   - the head of each struct is mirrored here; the comment names the file
-**     the mirror follows (mruby f56d44ecc).
+**     the mirror follows (mruby f601369b9).
 ** What is written is what the value means, not the struct: seconds and
 ** nanoseconds, capture offsets, counters.
 **
@@ -122,6 +122,8 @@ typedef struct {
   mrb_value regexp;
   int *captures;           /* [start0, end0, start1, end1, ...] in bytes, -1 = none */
   int num_captures;
+  int attempt;             /* where the matching attempt began (group 0's start
+                              unless \K moved it): =~ and start_with? answer it */
 } ck_match_data;
 
 static int
@@ -136,6 +138,8 @@ match_dump(mrb_state *mrb, mrb_value obj, mrb_checkpoint_buf *out)
     put64(b, (uint64_t)(int64_t)md->captures[i]);
     mrb_checkpoint_buf_bytes(mrb, out, b, 8);
   }
+  put64(b, (uint64_t)(int64_t)md->attempt);   /* (format version 2) */
+  mrb_checkpoint_buf_bytes(mrb, out, b, 8);
   return 0;
 }
 
@@ -151,6 +155,8 @@ match_restore(mrb_state *mrb, mrb_value obj, const uint8_t *bytes, size_t len, c
   md->num_captures = n;
   md->captures = (int*)mrb_malloc(mrb, sizeof(int) * (n > 0 ? n * 2 : 1));
   for (int i = 0; i < n * 2; i++) md->captures[i] = (int)(int64_t)get64(bytes + 8 + 8 * i);
+  size_t at = 8 + (size_t)n * 16;
+  md->attempt = len >= at + 8 ? (int)(int64_t)get64(bytes + at) : (n > 0 ? md->captures[0] : 0);
   return md;
 }
 

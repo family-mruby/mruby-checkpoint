@@ -60,7 +60,7 @@ module CheckpointText
       c['stack'].each_slice(8).with_index { |s, i| o << "    [#{i * 8}] #{s.map { |x| v(doc, x, 20) }.join(' ')}\n" }
       c['frames'].each do |f|
         o << "    #{f['index']}: #{sym(f['method'])}#{f['cfunc'] ? " C #{f['cfunc']}" : ''} proc=#{ref(f['proc'])} " \
-             "R0=stack[#{f['reg_base']}] pc=#{f['pc'] || '-'} n=#{f['argc']} nk=#{f['kwargc']} cci=#{f['cci']} " \
+             "R0=stack[#{f['reg_base']}] pc=#{f['pc'] || '-'} n=#{f['argc']} kw=#{f['keywords'] ? 1 : 0} cci=#{f['cci']} " \
              "blk=#{ref(f['block'])} #{f['env'] ? "#{f['env']['kind']}=##{f['env']['ref']}" : 'none'}" \
              "#{f['file'] ? " #{f['file']}:#{f['line']}" : ''}\n"
       end

@@ -10,7 +10,7 @@
 **
 ** Only the temporaries are judged. These are always kept:
 **   - R0 (self) and the argument registers up to the block slot (ci->n,
-**     ci->nk): the method's own arguments, read by super without arguments,
+**     ci->kw): the method's own arguments, read by super without arguments,
 **     block_given?, Proc#call (OP_CALL) and the keyword operations;
 **   - the local variables (R0 .. nlocals-1): an Env, binding, eval or
 **     local_variables can read them by name without an instruction here;
@@ -148,7 +148,7 @@ find_insn(const lirep *L, uint32_t pos)
 static void
 use_call(lword *u, int w, uint32_t a, uint32_t c, int with_block)
 {
-  uint32_t n = c & 0xf, nk = (c >> 4) & 0xf;
+  uint32_t n = c & 0xf, nk = (c >> 4) & 0xf;   /* the operand keeps the count (ci->kw is a flag) */
   uint32_t slots = (n == 15 ? 1 : n) + (nk == 15 ? 1 : 2 * nk);
   if (slots > 0) set_range(u, w, a + 1, a + slots);
   if (with_block) set_bit(u, w, a + slots + 1);

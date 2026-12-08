@@ -21,7 +21,7 @@ HTML (`--html`) には、命令列を除いた JSON (`--no-code` と同じ) が
 - 先頭の `inspect_json` が版 (いまは 1)。差の JSON は `inspect_diff` (いまは 1)。
 - フィールドを足すだけなら版は上げない。読む側は知らないフィールドを読み飛ばすこと。フィールドの意味を変える・フィールドを
   消すときに版を上げる。
-- イメージの形式の版は `header.format` (いまは 1)。リーダーは v1 のイメージだけを読む。
+- イメージの形式の版は `header.format` (いまは 2)。リーダーは版 2 のイメージだけを読む (2026-12-08 に 1 から上げた。形式 §17)。
 
 ## 2. 2 種類のフィールド
 
@@ -125,15 +125,15 @@ permanent (`permanent`、`permanent_proc`) 以外は、続けて `class` (クラ
 | `permanent` | `name` (形式 §8 の名前: `Object`、`T`、`S:T`、`M:Kernel#loop`、`V:Task::Queue@WAIT_RETRY` …) |
 | `permanent_proc` | `name` (`M:` の名前)、`irep` (フレームが動かしている mrblib の irep) |
 | `object` | `ivars` |
-| `string` | `text` か `hex`、`binary` (`String#b` のフラグ) |
-| `array` | `items` (値の配列) |
-| `hash` | `default` `{has_default, proc}`、`pairs` (`[キー, 値]` の配列)、`ivars` |
+| `string` | `text` か `hex`、`binary` (`String#b` のフラグ)、`ivars` |
+| `array` | `items` (値の配列)、`ivars` |
+| `hash` | `default` `{has_default, proc}`、`compare_by_identity`、`pairs` (`[キー, 値]` の配列)、`ivars` |
 | `range` | `begin`、`end`、`exclusive`、`uninitialized` |
 | `exception` | `message`、`backtrace`、`ivars` |
 | `class`・`module`・`singleton_class` | `superclass`、`instance_type`、`flags` `{no_allocate, inherited, prepended, has_method_table}`、`ivars` (定数・クラス変数・内部用の変数 `__classname__` など)、`methods` |
 | `iclass` | `superclass` (`class` が取り込んだモジュール) |
-| `proc` | `lambda`、`orphan`、`scope`、`body` (`{kind: "irep", irep}`・`{kind: "cfunc", name, aspec}`・`{kind: "alias", method}`)、`upper`、`env` (`{kind: "env"/"class", ref}` か null) |
-| `env` | `method`、`length`、`block_reg`、`visibility`、`on_stack`、スタック上なら `context`・`position` (そのコンテキストの `stack` の添字。そのフレームの R0)、切り離し済みなら `values` |
+| `proc` | `lambda`、`orphan`、`scope`、`cref`、`given_class`、`body` (`{kind: "irep", irep}`・`{kind: "cfunc", name, aspec}`・`{kind: "alias", method}`)、`upper`、`env` (`{kind: "env"/"class", ref}` か null)、`ivars` |
+| `env` | `method`、`length`、`block_reg`、`visibility`、`given_class`、`on_stack`、スタック上なら `context`・`position` (そのコンテキストの `stack` の添字。そのフレームの R0)、切り離し済みなら `values` と、あれば `special_variables` (特殊変数の欄の値) |
 | `data` | `type` (`Time`・`Task::Queue` …。空は未初期化)、`data_hex` (中身のバイト)、`decoded` (知っている型なら中身をフィールドにしたもの: Time は `{sec, nsec, zone}`、Task::Queue は `{closed}` など)、`ivars` |
 | `bigint` | `negative`、`hex`、`value` (10 進の文字列) |
 | `struct` | `items`、`ivars` |
@@ -144,7 +144,8 @@ permanent (`permanent`、`permanent_proc`) 以外は、続けて `class` (クラ
 | `random` | `state` (16 進)、`seed`、`ivars` |
 | `origin` | `superclass`、`has_methods`、`methods` |
 | `task` | `task` (Task の表の番号)、`ivars` |
-| `fiber` | `context` (コンテキストの番号。null は未初期化) |
+| `fiber` | `context` (コンテキストの番号。null は未初期化)、`ivars` |
+| `special_variables` | `slots` (特殊変数の値。0 = `$_`、1 = `$~`) |
 
 `ivars` は `[[名前, 値], ...]` (イメージの順)。`methods` の各要素は `{name, visibility, kind}` で、`kind`
 が `proc` なら `proc` (番号)、`cfunc` なら `cfunc` (関数の名前) と `aspec`、`undef` はフィールドなし。
@@ -166,6 +167,7 @@ permanent なものへの変更 (形式 §9)。各要素は `kind` (`define_meth
 |---|---|
 | `id`、`state` | 番号と、イメージのままの状態 (mruby の `mrb_fiber_state`: `created`・`running`・`resumed`・`suspended`・`transferred`・`terminated`。`state_code` はイメージの値)。意味を持つのは Fiber のコンテキストだけ (下の `activity`) |
 | `vmexec` | C から resume されたフラグ |
+| `base_level` | 呼び出しの深さの起点 |
 | `prev` | このコンテキストを resume したコンテキスト (戻る先) |
 | `fiber` | このコンテキストの Fiber のオブジェクト |
 | `stack` | スタック (レジスタの並び。値の配列) |
@@ -194,7 +196,7 @@ permanent なものへの変更 (形式 §9)。各要素は `kind` (`define_meth
 | `proc` | 実行中の Proc のオブジェクト |
 | `reg_base` | このフレームの R0 の `stack` の添字 |
 | `pc` | 命令列の中の位置 (null は無し) |
-| `argc`、`kwargc`、`cci`、`visibility`、`block`、`env` | 形式 §10 のまま (`env` は `{kind: "env"/"class", ref}`) |
+| `argc`、`keywords`、`cci`、`visibility`、`given_class`、`given`、`block`、`env`、`special_variables` | 形式 §10 のまま (`keywords` はキーワード引数があるか、`env` は `{kind: "env"/"class", ref}`、`special_variables` は特殊変数の入れ物か Env の番号) |
 | `irep` | (導出) 実行中の irep |
 | `file`、`line` | (導出) いま実行中の (または呼び出しから戻るのを待っている) 行。pc の 1 つ前の命令の行。pc が 0 のフレームは、始まる行 (pc 0 の命令の行。ブロックなら `do` の行) |
 | `location` | (導出) バックトレースの 1 行 (`file:line:in method`)。mruby がバックトレースに出さないフレームは null。pc が 0 のフレームは始まる行 (mruby 自身は pc の 1 つ前を引くので `(unknown):0` と出す) |
@@ -226,6 +228,7 @@ Task (`tasks[]`):
 | `priority`、`timeslice` | 優先度 (小さいほど先)、タイムスライスの残り (tick) |
 | `name`、`value` | 名前と戻り値 (値) |
 | `wait` | 待ちの理由: `{reason: "sleep", ticks_left}`・`{reason: "join", task}`・`{reason: "queue", queue, ticks_left}`、無ければ null。終了した Task では最後の待ち |
+| `parked`、`raise_mode`、`raise_woken`、`raise` | 前のタイムスライスが止まった Fiber のコンテキスト (null は無し)、`Task#raise` の届け方 (`immediate`・`on_blocking`・`never`)、待ちから起こされて受け取るところか、届いていない例外 (値) |
 | `main`、`running`、`host` | (導出) main の Task か、書き出したとき実行中だったか、埋め込む側の Task か |
 | `name_text` | (導出) 名前の文字列 (main の Task は `"main"`) |
 | `queue_index` | (導出) キューの中の順 (0 から。この順に動く) |

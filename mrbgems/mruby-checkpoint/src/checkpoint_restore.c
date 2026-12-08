@@ -43,10 +43,12 @@ typedef struct { struct RFiber *f; uint32_t ctx; } sfib;
 /* a context as read, before it is put in place */
 typedef struct {
   uint8_t status, flags;
+  uint16_t base_level;        /* v2 */
   uint32_t prev;
   struct RBasic *fib;
   uint32_t nvals; mrb_value *vals;
   uint32_t nframes; mrb_callinfo *frames; uint32_t *offs;
+  struct RBasic **svars;      /* v2: each frame's special variables (NULL: none) */
   struct mrb_context *c;
 } rctx;
 
@@ -59,6 +61,9 @@ typedef struct {
   int32_t remaining; uint8_t has_deadline;
   uint32_t join;
   struct RBasic *queue_obj;
+  uint32_t parked;            /* v2: the Fiber's context the last slice stopped in */
+  uint8_t raise_mode, raise_woken;
+  mrb_value raise;            /* v2: a Task#raise not taken yet */
   mrb_task *t;
 } rtask;
 typedef struct { struct RBasic *o; checkpoint_data_ent *de; const uint8_t *blob; size_t len; } dfix;
@@ -411,7 +416,9 @@ r_ivars(reader *r, struct RBasic *o)
   for (uint32_t i = 0; i < n && !r->failed; i++) {
     mrb_sym s = r_sym(r);
     mrb_value v = r_value(r);
-    if (r->fill && !r->failed) mrb_obj_iv_set(r->mrb, (struct RObject*)o, s, v);
+    /* mrb_iv_set: an object without an iv slot (String, Array, Proc, Fiber,
+       Struct, Set, Random) keeps its ivars in mrb->giv */
+    if (r->fill && !r->failed) mrb_iv_set(r->mrb, mrb_obj_value(o), s, v);
   }
 }
 
@@ -433,8 +440,53 @@ define_method(reader *r, struct RClass *c, mrb_sym sym, uint8_t vis, uint8_t kin
      image has the Proc's own (which differs for methods an origin holds) */
   struct RProc *p = (kind == GM_PROC) ? (struct RProc*)ptr : NULL;
   struct RClass *tc = (p && !MRB_PROC_ENV_P(p)) ? p->e.target_class : NULL;
+  /* A `==` of the class's own: mrb_define_method_raw would mark the classes
+     that have this one among their ancestors by a walk of the heap, which
+     is half built here. The flag is put on first, which skips the walk;
+     the classes below get it once everything is built (fix_class_flags). */
+  if (sym == MRB_OPSYM(eq)) c->flags |= MRB_FL_CLASS_EQ_DEFINED;
   mrb_define_method_raw(r->mrb, c, sym, m);
   if (tc && p->gc_color != MRB_GC_RED && !MRB_PROC_ENV_P(p)) p->e.target_class = tc;
+}
+
+/* The flags of classes that mruby keeps up as methods and constants change
+   (mruby f601369b9), for every class once the image is in:
+   MRB_FL_CLASS_EQ_DEFINED (a class among the ancestors defines its own `==`)
+   and MRB_FL_CLASS_CONST_FLAGS (the module marks a constant private or
+   deprecated, in its ivar __const_flags__), and what the VM reads off them
+   and off the operator methods (mrb->bop_redefined). */
+static int
+fix_class_cb(mrb_state *mrb, struct RBasic *obj, void *ud)
+{
+  (void)ud;
+  if (obj->tt != MRB_TT_CLASS && obj->tt != MRB_TT_MODULE && obj->tt != MRB_TT_SCLASS) {
+    return MRB_EACH_OBJ_OK;
+  }
+  struct RClass *k = (struct RClass*)obj;
+  if (mrb_obj_iv_defined(mrb, (struct RObject*)k, MRB_SYM(__const_flags__))) {
+    k->flags |= MRB_FL_CLASS_CONST_FLAGS;
+  }
+  if (!(k->flags & MRB_FL_CLASS_EQ_DEFINED)) {
+    for (struct RClass *s = k->super; s; s = s->super) {
+      struct RClass *a = (s->tt == MRB_TT_ICLASS) ? s->c : s;
+      if (a && (a->flags & MRB_FL_CLASS_EQ_DEFINED)) {
+        k->flags |= MRB_FL_CLASS_EQ_DEFINED;
+        break;
+      }
+    }
+  }
+  return MRB_EACH_OBJ_OK;
+}
+
+static void
+fix_class_flags(mrb_state *mrb)
+{
+  mrb_gc_each_live_object(mrb, fix_class_cb, NULL);   /* reads and sets flags only */
+  if ((mrb->nil_class->flags | mrb->true_class->flags | mrb->false_class->flags) &
+      MRB_FL_CLASS_EQ_DEFINED) {
+    mrb->bop_redefined |= MRB_BOP_NIL_TRUE_FALSE_EQ;
+  }
+  mrb_builtin_op_update(mrb, 0);
 }
 
 static void
@@ -580,6 +632,7 @@ r_object(reader *r, uint32_t id)
       if (kind == GK_BSTRING) RSTR_ENCODING_SET(mrb_str_ptr(str), MRB_STR_ENCODING_BINARY);
       r->objs[id - 1] = mrb_basic_ptr(str);
     }
+    r_ivars(r, o);
     break;
   }
 
@@ -590,6 +643,7 @@ r_object(reader *r, uint32_t id)
       mrb_value v = r_value(r);
       if (r->fill) mrb_ary_push(mrb, mrb_obj_value(o), v);
     }
+    r_ivars(r, o);
     break;
   }
 
@@ -614,6 +668,8 @@ r_object(reader *r, uint32_t id)
     if (r->fill) {
       if (fl & 1) o->flags |= MRB_HASH_DEFAULT;
       if (fl & 2) o->flags |= MRB_HASH_PROC_DEFAULT;
+      /* before the entries go in (they are added once every object is built) */
+      if (fl & 4) o->flags |= MRB_HASH_COMPARE_BY_IDENTITY;
     }
     break;
   }
@@ -752,10 +808,14 @@ r_object(reader *r, uint32_t id)
       if (fl & 1) p->flags |= MRB_PROC_STRICT;
       if (fl & 2) p->flags |= MRB_PROC_ORPHAN;
       if (fl & 4) p->flags |= MRB_PROC_SCOPE;
+      /* (the same bits are a C function's compressed aspec) */
+      if (body == 0 && (fl & 8)) p->flags |= MRB_PROC_CREF;
+      if (body == 0 && (fl & 16)) p->flags |= MRB_PROC_GIVEN;
       p->upper = (const struct RProc*)upper;
       if (ek == 1) { p->e.env = (struct REnv*)e; p->flags |= MRB_PROC_ENVSET; }
       else if (ek == 2) p->e.target_class = (struct RClass*)e;
     }
+    r_ivars(r, o);
     break;
   }
 
@@ -767,11 +827,14 @@ r_object(reader *r, uint32_t id)
     uint8_t bidx = r_u8(r);
     uint8_t vis = r_u8(r);
     uint8_t onstack = r_u8(r);
+    if (bidx >= 64) { rfail(r, "env #%u: block index %u out of range", id, bidx); break; }
+    if ((vis & 0x20) && onstack) { rfail(r, "env #%u on the stack with special variables", id); break; }
     if (r->fill) {
       e->mid = mid;
       MRB_ENV_SET_LEN(e, len);
       MRB_ENV_SET_BIDX(e, bidx);
-      e->flags = (e->flags & ~(0xfu << 16)) | ((uint32_t)vis << 16);
+      e->flags = (e->flags & ~(0xfu << 16)) | ((uint32_t)(vis & 0xf) << 16);
+      if (vis & 0x10) MRB_ENV_SET_GIVEN_CLASS(e);
     }
     if (onstack) {
       uint32_t cx = r_u32(r);
@@ -788,14 +851,19 @@ r_object(reader *r, uint32_t id)
     }
     else {
       mrb_value *st = NULL;
+      int svar = (vis & 0x20) != 0;   /* the special-variable slot past the locals */
       if (r->fill) {
-        st = (mrb_value*)mrb_malloc(mrb, sizeof(mrb_value) * (len ? len : 1));
+        st = (mrb_value*)mrb_malloc(mrb, svar ? MRB_ENV_SVAR_STACK_SIZE(len) : sizeof(mrb_value) * (len ? len : 1));
         e->stack = st;
         e->cxt = NULL;
       }
-      for (int i = 0; i < len; i++) {
+      for (int i = 0; i < len + svar; i++) {
         mrb_value v = r_value(r);
         if (r->fill) st[i] = v;
+      }
+      if (r->fill && svar) {
+        MRB_ENV_SET_SVAR(e);
+        mrb->svar_used = TRUE;
       }
     }
     break;
@@ -921,6 +989,29 @@ r_object(reader *r, uint32_t id)
         r->sfibs = (sfib*)ck_realloc(r->G, r->sfibs, sizeof(sfib) * r->capsfib);
       }
       r->sfibs[r->nsfib].f = (struct RFiber*)o; r->sfibs[r->nsfib].ctx = cx; r->nsfib++;
+    }
+    r_ivars(r, o);
+    break;
+  }
+
+  case GK_SVAR: {
+    /* the special variables of a scope; a writer with more slots than this
+       build has keeps the extra ones to itself */
+    uint8_t n = r_u8(r);
+    if (!r->fill) {
+      struct RSvar *sv = (struct RSvar*)alloc_obj(r, MRB_TT_SVAR);
+      mrb_value *slots = (mrb_value*)mrb_malloc(mrb, sizeof(mrb_value) * MRB_SVAR_MAX);
+      for (int i = 0; i < MRB_SVAR_MAX; i++) slots[i] = mrb_nil_value();
+      sv->slots = slots;
+      r->objs[id - 1] = (struct RBasic*)sv;
+    }
+    for (int i = 0; i < n && !r->failed; i++) {
+      mrb_value v = r_value(r);
+      if (r->fill && i < MRB_SVAR_MAX) ((struct RSvar*)o)->slots[i] = v;
+    }
+    if (r->fill) {
+      o->c = NULL;
+      mrb->svar_used = TRUE;
     }
     break;
   }
@@ -1188,12 +1279,14 @@ r_frame(reader *r, rctx *x, uint32_t cid, uint32_t k)
   uint32_t off = r_u32(r);
   uint32_t pc = r_u32(r);
   ci->n = r_u8(r) & 0xf;
-  ci->kw = r_u8(r) & 0x1;  /* mruby f601369b9: kw:1 (was nk:4), see checkpoint_dump.c */
+  ci->kw = r_u8(r) & 0x1;
   ci->cci = r_u8(r);
   ci->vis = r_u8(r);
+  ci->given = r_u8(r);   /* v2 */
   ci->blk = (struct RProc*)r_obj(r);
   uint8_t uk = r_u8(r);
   struct RBasic *u = r_obj(r);
+  x->svars[k] = r_obj(r);   /* v2: the frame's special variables */
   if (r->failed) return;
   if (kind == GF_RUBY && (!ci->proc || MRB_PROC_CFUNC_P(ci->proc))) { rfail(r, "frame %u of context %u has no Ruby proc", k, cid); return; }
   if (off > x->nvals) { rfail(r, "frame %u stack offset out of range", k); return; }
@@ -1218,6 +1311,7 @@ r_contexts(reader *r)
     rctx *x = &r->ctxs[i];
     x->status = r_u8(r);
     x->flags = r_u8(r);
+    x->base_level = r_u16(r);   /* v2 */
     x->prev = r_u32(r);
     x->fib = r_obj(r);
     if (x->prev > r->nctx) { rfail(r, "context #%u out of range", x->prev); return; }
@@ -1233,6 +1327,7 @@ r_contexts(reader *r)
     if (x->nframes == 0 && x->nvals > 0) { rfail(r, "a stack without frames in context %u", i + 1); return; }
     x->frames = (mrb_callinfo*)ck_calloc(r->G, x->nframes + 1, sizeof(mrb_callinfo));
     x->offs = (uint32_t*)ck_calloc(r->G, x->nframes + 1, sizeof(uint32_t));
+    x->svars = (struct RBasic**)ck_calloc(r->G, x->nframes + 1, sizeof(struct RBasic*));
     for (uint32_t k = 0; k < x->nframes && !r->failed; k++) r_frame(r, x, i + 1, k);
   }
   if (!r->failed && r->ctxs[0].nframes == 0 && r->ctxs[0].status != MRB_FIBER_CREATED &&
@@ -1285,7 +1380,19 @@ r_sched(reader *r, int *switch_pending, int *loop_running, uint16_t *unit, uint3
       break;
     default: rfail(r, "Task #%u waits for reason %u", i + 1, t->reason); break;
     }
+    /* v2 */
+    t->parked = r_u32(r);
+    t->raise_mode = r_u8(r);
+    t->raise_woken = r_u8(r);
+    t->raise = r_value(r);
     if (r->failed) break;
+    if (t->parked > r->nctx || (t->parked && (t->queue == 255 || t->parked == t->ctx || t->parked == 1))) {
+      rfail(r, "Task #%u stopped in a context out of range", i + 1); break;
+    }
+    if (t->raise_mode > MRB_TASK_RAISE_NEVER) { rfail(r, "Task #%u: bad raise mode %u", i + 1, t->raise_mode); break; }
+    if (!mrb_nil_p(t->raise) && mrb_type(t->raise) != MRB_TT_EXCEPTION) {
+      rfail(r, "Task #%u is to raise something that is not an exception", i + 1); break;
+    }
     if (!t->self || t->self->tt != MRB_TT_CDATA || DATA_TYPE(mrb_obj_value(t->self)) != r->task_type) {
       rfail(r, "Task #%u has no Task object", i + 1); break;
     }
@@ -1379,6 +1486,9 @@ r_vm(reader *r)
     t->timeslice = rt->timeslice;
     t->name = rt->name;
     t->result = rt->result;
+    t->raise_mode = rt->raise_mode;
+    t->raise_woken = rt->raise_woken ? TRUE : FALSE;
+    t->raise = mrb_nil_p(rt->raise) ? NULL : mrb_obj_ptr(rt->raise);
     t->self = mrb_obj_value(rt->self);
     DATA_PTR(t->self) = t;
     if (rt->queue != 255) r->ctxs[rt->ctx - 1].c = &t->c;
@@ -1411,6 +1521,9 @@ r_vm(reader *r)
     size_t size = (size_t)x->nvals + 128;
     size_t cisize = (size_t)x->nframes + 16;
     if (i == 0) {
+      /* the frames are new: so are their special variables (made again below) */
+      mrb_free(mrb, c->svars);
+      c->svars = NULL;
       if ((size_t)(c->stend - c->stbase) < size) {
         c->stbase = (mrb_value*)mrb_realloc(mrb, c->stbase, sizeof(mrb_value) * size);
         c->stend = c->stbase + size;
@@ -1442,8 +1555,19 @@ r_vm(reader *r)
     x->c->vmexec = (x->flags & 1) ? TRUE : FALSE;
     x->c->prev = x->prev ? r->ctxs[x->prev - 1].c : NULL;
     x->c->fib = (struct RFiber*)x->fib;
+    x->c->base_level = x->base_level;
+    for (uint32_t k = 0; k < x->nframes; k++) {
+      if (x->svars[k]) mrb_ci_svar_set(mrb, x->c, &x->c->cibase[k], x->svars[k]);
+    }
   }
-  for (size_t i = 0; i < r->nsfib; i++) r->sfibs[i].f->cxt = r->ctxs[r->sfibs[i].ctx - 1].c;
+  for (size_t i = 0; i < r->nsfib; i++) {
+    struct RFiber *f = r->sfibs[i].f;
+    uint32_t cx = r->sfibs[i].ctx;
+    f->cxt = r->ctxs[cx - 1].c;
+    /* Fiber.current at the root or in a Task: the context goes with its
+       owner, not with the Fiber (MRB_FL_FIBER_BORROWED) */
+    if (owner[cx - 1] != 3) f->flags |= MRB_FL_FIBER_BORROWED;
+  }
   for (size_t i = 0; i < r->nsenv; i++) {
     struct mrb_context *c = r->ctxs[r->senvs[i].ctx - 1].c;
     r->senvs[i].e->cxt = c;
@@ -1463,6 +1587,13 @@ r_vm(reader *r)
   for (uint32_t i = 0; i < r->ntask; i++) {
     rtask *rt = &r->tasks[i];
     mrb_task *t = rt->t;
+    if (rt->parked) {
+      /* the Fiber the last slice stopped in: its resumers lead to the Task */
+      struct mrb_context *pc = r->ctxs[rt->parked - 1].c, *c = pc;
+      while (c && c != &t->c) c = c->prev;
+      if (!c) { rfail(r, "Task #%u stopped in a Fiber it did not resume", i + 1); return; }
+      t->parked = pc;
+    }
     if (rt->reason == MRB_TASK_REASON_SLEEP) {
       t->wait.wakeup_tick = mrb_task_normalize_wakeup(now + (uint32_t)conv_remaining(rt->remaining, unit));
     }
@@ -1786,6 +1917,7 @@ reader_free(reader *r)
     ck_free(r->G, r->ctxs[i].vals);
     ck_free(r->G, r->ctxs[i].frames);
     ck_free(r->G, r->ctxs[i].offs);
+    ck_free(r->G, r->ctxs[i].svars);
   }
   ck_free(r->G, r->ctxs);
   ck_free(r->G, r->tasks);
@@ -2020,6 +2152,7 @@ mrb_checkpoint_restore(mrb_state *mrb, const uint8_t *buf, size_t len)
       if ((r.okind[i] == GK_HASH || r.okind[i] == GK_SET) && r.ofrozen[i]) r.objs[i]->frozen = 1;
     }
     for (size_t i = 0; i < r.nfl && !r.failed; i++) r.fl[i]->frozen = 1;
+    if (!r.failed) fix_class_flags(mrb);
   }
 
   mrb_gc_arena_restore(mrb, ai);

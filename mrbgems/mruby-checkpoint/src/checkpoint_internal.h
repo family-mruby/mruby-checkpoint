@@ -15,7 +15,11 @@
 /* ---- format constants (doc/format_v1.md) ---- */
 
 #define CHECKPOINT_MAGIC "MRCK"
-#define CHECKPOINT_FORMAT_VERSION 1
+/* 2: mruby f601369b9 (doc/format_v1.md section 17): the ivars of objects
+   without an iv slot, the special variables, the new flags of Procs, Envs,
+   Hashes and frames, and the Task fields of Fibers inside Tasks and
+   Task#raise. A version-1 image is not read. */
+#define CHECKPOINT_FORMAT_VERSION 2
 
 /* value tags */
 enum {
@@ -36,6 +40,8 @@ enum {
   /* v1 */
   GK_TASK = 26,      /* a Task object: its record in the scheduler section */
   GK_FIBER = 27,     /* a Fiber object: its execution context */
+  /* v2 */
+  GK_SVAR = 28,      /* the special variables of a scope (MRB_TT_SVAR) */
 };
 
 /* frame kinds (v1) */

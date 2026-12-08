@@ -23,9 +23,10 @@
 **     Task.run (the call is made again: its frame is dropped and the
 **     caller's pc set back to the call), the return of Task.pass (nil), or
 **     the host's mrb_task_run (a host that ran the scheduler from C).
-** task_slice, wake_join and rotate follow execute_task, wake_up_join_waiters
-** and task_run_body of mruby-task/src/task.c (mruby f56d44ecc), which are
-** static there. The scheduler itself (its queues, the order of priorities)
+** task_slice, wake_join, abandon_fibers and loop_after_slice follow
+** execute_task, wake_up_join_waiters, task_abandon_fibers and task_run_body
+** of mruby-task/src/task.c (mruby f601369b9, with the switch requests of
+** patches/0002 counted), which are static there. The scheduler itself (its queues, the order of priorities)
 ** is not changed.
 */
 
@@ -199,10 +200,10 @@ wake_join(mrb_state *mrb, mrb_task *done)
       curr->reason = MRB_TASK_REASON_NONE;
       curr->wait.join = NULL;
       mrb_task_q_insert(mrb, curr);
-      if (mrb->c != mrb->root_c && !mrb->task.switching) {
-        mrb_task *running = checkpoint_task_of_context(mrb, mrb->c);
+      if (mrb->c != mrb->root_c) {
+        mrb_task *running = mrb_task_running(mrb);
         if (running && curr->priority < running->priority) {
-          mrb->task.switching = TRUE;
+          task_request_switch(mrb);
         }
       }
     }
@@ -211,9 +212,29 @@ wake_join(mrb_state *mrb, mrb_task *done)
   mrb_task_excl_exit(mrb);
 }
 
+/* task_abandon_fibers: the Fibers a stopped Task leaves unfinished never
+   run again */
+static void
+abandon_fibers(mrb_state *mrb, mrb_task *t)
+{
+  struct mrb_context *c;
+  for (c = t->parked; c != &t->c; c = c->prev) {
+    if (!c) return;
+    mrb_env_detach_all(mrb, c, TRUE);
+  }
+  for (c = t->parked; c != &t->c; ) {
+    struct mrb_context *prev = c->prev;
+    c->status = MRB_FIBER_TERMINATED;
+    c->prev = NULL;
+    c = prev;
+  }
+  t->parked = NULL;
+}
+
 typedef struct { mrb_task *t; const struct RProc *proc; const mrb_code *pc; } slice_args;
 
-/* execute_task_vm */
+/* execute_task_vm (a Task#raise is not taken here: the writer's slice took
+   what it was to take where the slice began) */
 static mrb_value
 slice_vm(mrb_state *mrb, void *ud)
 {
@@ -247,6 +268,7 @@ task_slice(mrb_state *mrb, mrb_task *t, struct mrb_context *start, int ended)
     t->status = MRB_TASK_STATUS_RUNNING;
     t->c.prev = mrb->c;
     mrb->c = start;
+    t->parked = NULL;
     mrb->task.switching = FALSE;
     slice_args a = { t, start->ci->proc, start->ci->pc };
     t->c.vmexec = TRUE;
@@ -261,6 +283,18 @@ task_slice(mrb_state *mrb, mrb_task *t, struct mrb_context *start, int ended)
 
   t->c.vmexec = FALSE;
   mrb->task.switching = FALSE;
+  /* a slice can end inside a Fiber the Task resumed: the next one goes on
+     there (a slice that had ended at the safe point stopped in start) */
+  struct mrb_context *stopped = ended ? start : mrb->c;
+  for (struct mrb_context *c = stopped; c; c = c->prev) {
+    if (c == &t->c) {
+      if (stopped != &t->c) {
+        t->parked = stopped;
+        mrb_write_barrier(mrb, (struct RBasic*)stopped->fib);
+      }
+      break;
+    }
+  }
   mrb->c = prev_c;
   t->c.prev = NULL;
   prev_c->ci = prev_ci;
@@ -270,6 +304,7 @@ task_slice(mrb_state *mrb, mrb_task *t, struct mrb_context *start, int ended)
   }
   if (t->c.status == MRB_TASK_STOPPED) {
     mrb->task.switching = FALSE;
+    abandon_fibers(mrb, t);
     mrb_task_excl_enter(mrb);
     mrb_task_q_delete(mrb, t);
     t->status = MRB_TASK_STATUS_DORMANT;

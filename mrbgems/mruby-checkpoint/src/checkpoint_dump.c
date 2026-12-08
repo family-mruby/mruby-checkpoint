@@ -359,7 +359,9 @@ w_object(dumper *d, uint32_t id)
       d->leaves[d->nleaves++] = o;
     }
   }
-  else if (checkpoint_perm_heap_p(d->P, o)) {
+  else if (checkpoint_perm_heap_p(d->P, o) && o->tt != MRB_TT_SVAR) {
+    /* (the special variables of a frame that ran while the VM was opened,
+       the root's, are carried as new ones, like a String) */
     if (o->tt == MRB_TT_CLASS || o->tt == MRB_TT_MODULE) {
       fail(d, "object made by mrb_open has no name: %s %s (%s)",
            type_name(o->tt), class_name(mrb, (struct RClass*)o), reach);
@@ -388,8 +390,13 @@ w_object(dumper *d, uint32_t id)
 
   case MRB_TT_STRING: {
     mrb_value s = mrb_obj_value(o);
-    HEADER(RSTR_BINARY_P((struct RString*)o) ? GK_BSTRING : GK_STRING);
+    unsigned enc = RSTR_ENCODING((struct RString*)o);
+    if (enc != MRB_STR_ENCODING_DEFAULT && enc != MRB_STR_ENCODING_BINARY) {
+      fail(d, "a String in encoding #%u, neither the default nor binary (%s)", enc, reach);
+    }
+    HEADER(enc == MRB_STR_ENCODING_BINARY ? GK_BSTRING : GK_STRING);
     gb_str(mrb, b, RSTRING_PTR(s), (size_t)RSTRING_LEN(s));
+    w_ivars(d, b, o, id);   /* v2: a String's ivars (mrb->giv) */
     break;
   }
 
@@ -402,6 +409,7 @@ w_object(dumper *d, uint32_t id)
       snprintf(label, sizeof(label), "element %d of #%u", (int)i, id);
       w_value(d, b, RARRAY_PTR(a)[i], label);
     }
+    w_ivars(d, b, o, id);   /* v2: an Array's ivars (mrb->giv) */
     break;
   }
 
@@ -410,6 +418,7 @@ w_object(dumper *d, uint32_t id)
     uint8_t fl = 0;
     if (MRB_RHASH_DEFAULT_P(h)) fl |= 1;
     if (MRB_RHASH_PROCDEFAULT_P(h)) fl |= 2;
+    if (o->flags & MRB_HASH_COMPARE_BY_IDENTITY) fl |= 4;
     HEADER(GK_HASH);
     gb_u8(mrb, b, fl);
     gb_u32(mrb, b, (uint32_t)mrb_hash_size(mrb, h));
@@ -505,6 +514,16 @@ w_object(dumper *d, uint32_t id)
     if (MRB_PROC_STRICT_P(p)) fl |= 1;
     if (MRB_PROC_ORPHAN_P(p)) fl |= 2;
     if (MRB_PROC_SCOPE_P(p)) fl |= 4;
+    if (!MRB_PROC_CFUNC_P(p)) {
+      /* v2: bits 14 and 15 are the compressed aspec of a C function's Proc */
+      if (MRB_PROC_CREF_P(p)) fl |= 8;
+      if (MRB_PROC_GIVEN_P(p)) fl |= 16;
+#ifdef MRB_USE_REFINEMENTS
+      if (MRB_PROC_REFSCOPE(p) != 0) {
+        fail(d, "a Proc under a refinement (using): not carried (%s)", reach);
+      }
+#endif
+    }
     HEADER(GK_PROC);
     gb_u8(mrb, b, fl);
     if (MRB_PROC_ALIAS_P(p)) {
@@ -543,16 +562,21 @@ w_object(dumper *d, uint32_t id)
       gb_u8(mrb, b, 0);
       gb_u32(mrb, b, 0);
     }
+    w_ivars(d, b, o, id);   /* v2: a Proc's ivars (mrb->giv) */
     break;
   }
 
   case MRB_TT_ENV: {
     struct REnv *e = (struct REnv*)o;
+    int svar = !MRB_ENV_ONSTACK_P(e) && MRB_ENV_SVAR_P(e) && e->stack;
     HEADER(GK_ENV);  /* the class field is the target class */
     gb_u32(mrb, b, sym_ref(d, e->mid));
     gb_u8(mrb, b, (uint8_t)MRB_ENV_LEN(e));
     gb_u8(mrb, b, (uint8_t)MRB_ENV_BIDX(e));
-    gb_u8(mrb, b, (uint8_t)((e->flags >> 16) & 0xf));
+    /* bits 0-3: flags 16-19; v2: bit 4 the given class (flag 14), bit 5 the
+       special-variable slot past the locals of a closed env (flag 15) */
+    gb_u8(mrb, b, (uint8_t)(((e->flags >> 16) & 0xf) |
+                            (MRB_ENV_GIVEN_CLASS_P(e) ? 0x10 : 0) | (svar ? 0x20 : 0)));
     if (MRB_ENV_ONSTACK_P(e)) {
       /* the registers of a frame still running in some context: the
          context and the position in its stack */
@@ -573,6 +597,29 @@ w_object(dumper *d, uint32_t id)
         snprintf(label, sizeof(label), "slot %d of env #%u", (int)i, id);
         w_value(d, b, e->stack[i], label);
       }
+      if (svar) {
+        snprintf(label, sizeof(label), "special variables of env #%u", id);
+        w_value(d, b, MRB_ENV_SVAR_SLOT(e->stack, MRB_ENV_LEN(e)), label);
+      }
+    }
+    break;
+  }
+
+  case MRB_TT_SVAR: {
+    /* v2: the special variables of a scope ($~, $_): their slots */
+    struct RSvar *sv = (struct RSvar*)o;
+    HEADER(GK_SVAR);
+    gb_u8(mrb, b, MRB_SVAR_MAX);
+    for (int i = 0; i < MRB_SVAR_MAX; i++) {
+      mrb_value v = sv->slots ? sv->slots[i] : mrb_nil_value();
+      /* what the gems' mrblib left in the root's top frame while the VM
+         was opened (a $~ of their own) is not the program's: nil */
+      if (!mrb_immediate_p(v) && checkpoint_perm_heap_p(d->P, mrb_basic_ptr(v)) &&
+          !checkpoint_perm_name_of(d->P, mrb_basic_ptr(v))) {
+        v = mrb_nil_value();
+      }
+      snprintf(label, sizeof(label), "special variable %d of #%u", i, id);
+      w_value(d, b, v, label);
     }
     break;
   }
@@ -681,6 +728,7 @@ w_object(dumper *d, uint32_t id)
     struct RFiber *f = (struct RFiber*)o;
     HEADER(GK_FIBER);
     gb_u32(mrb, b, ctx_ref(d, f->cxt));
+    w_ivars(d, b, o, id);   /* v2: a Fiber's ivars (mrb->giv) */
     break;
   }
 
@@ -805,6 +853,10 @@ same_value(mrb_value a, mrb_value b)
   case MRB_TT_INTEGER: return mrb_integer(a) == mrb_integer(b);
   case MRB_TT_FLOAT: {
     mrb_float x = mrb_float(a), y = mrb_float(b);
+    /* every NaN carries a count of its own in its payload (mruby
+       f601369b9, mrb_nan_serialize): a NaN of the baseline made again from
+       the fixed table is another count, the same value */
+    if (x != x && y != y) return 1;
     return memcmp(&x, &y, sizeof(mrb_float)) == 0;
   }
   case MRB_TT_SYMBOL: return mrb_symbol(a) == mrb_symbol(b);
@@ -967,10 +1019,6 @@ w_patches(dumper *d)
   checkpoint_perm *P = d->P;
   char label[200];
 
-  /* the C side's GC roots (mrb_gc_register: the Tasks, a host's own values)
-     are not the program's: the reader's scheduler and host register theirs */
-  mrb_sym gc_root = mrb_intern_lit(mrb, "_gc_root_");
-  mrb_value roots = mrb_gv_get(mrb, gc_root);
   uint32_t nsnaps = checkpoint_perm_nsnaps(P);
   /* the permanent objects whose contents changed: a permanent Hash or Set
      that has one of them as a key or element is written again too, so the
@@ -985,7 +1033,6 @@ w_patches(dumper *d)
   for (uint32_t k = 0; k < nsnaps && !d->failed; k++) {
     struct RBasic *o = checkpoint_perm_snap_obj(P, k);
     if (!o) continue;   /* a table name this state lacks */
-    if (mrb_array_p(roots) && o == mrb_basic_ptr(roots)) continue;
     const char *name = checkpoint_perm_name_of(P, o);
     snprintf(label, sizeof(label), "permanent %s", name);
 
@@ -1115,7 +1162,6 @@ w_patches(dumper *d)
   checkpoint_collect_gv(mrb, &gv, &ngv);
   for (int i = 0; i < ngv; i++) {
     int j;
-    if (gv[i].sym == gc_root) continue;
     for (j = 0; j < P->ngv; j++) if (P->gv[j].sym == gv[i].sym) break;
     if (j < P->ngv && same_value(P->gv[j].val, gv[i].val)) continue;
     gb_u8(mrb, &d->patches, GP_GV_SET);
@@ -1126,7 +1172,6 @@ w_patches(dumper *d)
   }
   for (int j = 0; j < P->ngv; j++) {
     int i;
-    if (P->gv[j].sym == gc_root) continue;
     for (i = 0; i < ngv; i++) if (P->gv[j].sym == gv[i].sym) break;
     if (i < ngv) continue;
     gb_u8(mrb, &d->patches, GP_GV_REMOVE);
@@ -1199,7 +1244,6 @@ rewrite_holders(dumper *d)
   pm_init(&fresh);
   for (uint32_t i = d->leaves_done; i < d->nleaves; i++) pm_put(mrb, &fresh, d->leaves[i], 1);
   d->leaves_done = d->nleaves;
-  mrb_value roots = mrb_gv_get(mrb, mrb_intern_lit(mrb, "_gc_root_"));
   int any = 0;
   uint32_t n = checkpoint_perm_count(P);
   int ai = mrb_gc_arena_save(mrb);
@@ -1209,7 +1253,7 @@ rewrite_holders(dumper *d)
     if (!name || is_func) continue;
     struct RBasic *o = (struct RBasic*)checkpoint_perm_ref(P, i + 1);
     if (!o || pm_get(&d->emitted, o, NULL)) continue;
-    if (checkpoint_perm_internal_p(P, o) || (!mrb_immediate_p(roots) && o == mrb_basic_ptr(roots))) continue;
+    if (checkpoint_perm_internal_p(P, o)) continue;
     if (!holds_leaf(mrb, o, &fresh)) continue;
     w_content(d, o, name);
     any = 1;
@@ -1281,6 +1325,7 @@ w_context(dumper *d, uint32_t id)
 
   gb_u8(mrb, b, (uint8_t)c->status);
   gb_u8(mrb, b, c->vmexec ? 1 : 0);
+  gb_u16(mrb, b, c->base_level);   /* v2 */
   gb_u32(mrb, b, ctx_ref(d, c->prev));
   snprintf(label, sizeof(label), "fiber of context %u", id);
   gb_u32(mrb, b, obj_ref(d, c->fib, label));
@@ -1355,13 +1400,10 @@ w_context(dumper *d, uint32_t id)
     gb_u32(mrb, b, (uint32_t)(ci->stack - c->stbase));
     gb_u32(mrb, b, (ci->pc && p && !MRB_PROC_CFUNC_P(p)) ? (uint32_t)(ci->pc - p->body.irep->iseq) : UINT32_MAX);
     gb_u8(mrb, b, ci->n);
-    /* mruby f601369b9: the keyword count nk:4 became the flag kw:1 (and
-       ci->given was added). Only the flag is written here, in the byte the
-       count had; the image format is to be revised with the rest of the new
-       mrb_callinfo (Family mruby's doc/picoruby_sync, Y2b). */
     gb_u8(mrb, b, ci->kw);
     gb_u8(mrb, b, ci->cci);
     gb_u8(mrb, b, ci->vis);
+    gb_u8(mrb, b, ci->given);   /* v2 */
     snprintf(label, sizeof(label), "block of frame %u of context %u", k, id);
     gb_u32(mrb, b, obj_ref(d, ci->blk, label));
     struct REnv *e = mrb_vm_ci_env(ci);
@@ -1379,6 +1421,10 @@ w_context(dumper *d, uint32_t id)
       gb_u8(mrb, b, 0);
       gb_u32(mrb, b, 0);
     }
+    /* v2: the frame's special variables (a container, or the env of the
+       scope it shares them with) */
+    snprintf(label, sizeof(label), "special variables of frame %u of context %u", k, id);
+    gb_u32(mrb, b, obj_ref(d, mrb_ci_svar(c, ci), label));
   }
 }
 
@@ -1416,6 +1462,9 @@ w_sched(dumper *d)
   gbuf *b = &d->sched;
   char label[200];
 
+  /* mrb_vm_exec takes a Task#raise as it starts (execute_task hands it
+     over): never pending at a safe point */
+  if (mrb->task.raise) fail(d, "a Task#raise is on its way into the running code");
   uint8_t fl = 0;
   if (d->G->dump_switch) fl |= 1;
   if (mrb->task.loop_running) fl |= 2;
@@ -1517,6 +1566,15 @@ w_sched(dumper *d)
       fail(d, "Task #%u waits for reason %u, not in format v1", i + 1, t->reason);
       break;
     }
+    /* v2: the Fiber the last slice stopped in, and a Task#raise not taken */
+    if (t->parked && t->parked != &t->c) {
+      gb_u32(mrb, b, ctx_ref(d, t->parked));
+    }
+    else gb_u32(mrb, b, 0);
+    gb_u8(mrb, b, t->raise_mode);
+    gb_u8(mrb, b, t->raise_woken ? 1 : 0);
+    snprintf(label, sizeof(label), "the exception Task #%u is to raise", i + 1);
+    w_value(d, b, t->raise ? mrb_obj_value(t->raise) : mrb_nil_value(), label);
   }
 
   /* the running Task: the context it was entered from runs the scheduler's

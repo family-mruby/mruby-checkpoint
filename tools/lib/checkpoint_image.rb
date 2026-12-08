@@ -16,7 +16,7 @@
 
 module CheckpointImage
   JSON_VERSION = 1
-  FORMAT_VERSION = 1
+  FORMAT_VERSION = 2
 
   class FormatError < StandardError
     attr_reader :offset, :where, :reason
@@ -125,7 +125,9 @@ module CheckpointImage
     12 => 'proc', 13 => 'env', 14 => 'data', 15 => 'permanent_proc', 16 => 'bigint',
     17 => 'struct', 18 => 'set', 19 => 'rational', 20 => 'complex', 21 => 'break',
     23 => 'random', 24 => 'origin', 25 => 'string', 26 => 'task', 27 => 'fiber',
+    28 => 'special_variables',
   }.freeze
+  RAISE_MODES = %w(immediate on_blocking never).freeze
   INSTANCE_TYPES = %w(default object exception string array hash range proc data struct set
                       complex rational bigint random).freeze
   VISIBILITY = %w(public private protected).freeze
@@ -449,13 +451,15 @@ module CheckpointImage
       when 3, 25
         o.merge!(CheckpointImage.json_bytes(r.str))
         o['binary'] = k == 25
+        o['ivars'] = ivars
       when 4, 17
         n = count('items')
         o['items'] = Array.new(n) { value }
-        o['ivars'] = ivars if k == 17
+        o['ivars'] = ivars
       when 5
         fl = r.u8
         o['default'] = { 'has_default' => fl & 1 == 1, 'proc' => fl & 2 == 2 }
+        o['compare_by_identity'] = fl & 4 == 4
         n = count('pairs')
         o['pairs'] = Array.new(n) { [value, value] }
         o['ivars'] = ivars
@@ -486,6 +490,8 @@ module CheckpointImage
         o['lambda'] = fl & 1 == 1
         o['orphan'] = fl & 2 == 2
         o['scope'] = fl & 4 == 4
+        o['cref'] = fl & 8 == 8
+        o['given_class'] = fl & 16 == 16
         at = r.pos
         o['body'] =
           case (bk = r.u8)
@@ -499,11 +505,15 @@ module CheckpointImage
           end
         o['upper'] = obj_ref(PROCS)
         o['env'] = env_link('proc environment')
+        o['ivars'] = ivars
       when 13
         o['method'] = sym
         o['length'] = r.u8
         o['block_reg'] = r.u8
-        o['visibility'] = visibility_flags(r.u8)
+        vf = r.u8
+        o['visibility'] = visibility_flags(vf & 0xf)
+        o['given_class'] = vf & 0x10 == 0x10
+        svar = vf & 0x20 == 0x20
         at = r.pos
         case (s = r.u8)
         when 1
@@ -513,6 +523,7 @@ module CheckpointImage
         when 0
           o['on_stack'] = false
           o['values'] = Array.new(o['length']) { value }
+          o['special_variables'] = value if svar
         else r.fail!("Env stack mark #{s} is not 0 or 1", at)
         end
       when 14
@@ -561,6 +572,10 @@ module CheckpointImage
         o['ivars'] = ivars
       when 27
         o['context'] = ctx_ref
+        o['ivars'] = ivars
+      when 28
+        n = r.u8
+        o['slots'] = Array.new(n) { value }
       end
     end
 
@@ -586,7 +601,7 @@ module CheckpointImage
         when 'Time' then { 'sec' => b.i64, 'nsec' => b.i64, 'zone' => { 1 => 'utc', 2 => 'local' }[b.u8] || 'other' }
         when 'MatchData'
           n = b.u64
-          { 'captures' => Array.new(n) { [b.i64, b.i64] } }
+          { 'captures' => Array.new(n) { [b.i64, b.i64] }, 'attempt' => b.i64 }
         when 'CombinationState'
           k = b.u64
           d = { 'k' => k, 'n' => b.u64, 'mode' => b.u64 }
@@ -653,7 +668,7 @@ module CheckpointImage
       r.fail!("unknown context state #{st}", at) unless st < CONTEXT_STATES.size
       fl = r.u8
       c = { 'id' => id, 'state' => CONTEXT_STATES[st], 'state_code' => st, 'vmexec' => fl & 1 == 1,
-            'prev' => ctx_ref, 'fiber' => obj_ref(%w(fiber)) }
+            'base_level' => r.u16, 'prev' => ctx_ref, 'fiber' => obj_ref(%w(fiber)) }
       r.where = "contexts > #{id} > stack"
       n = count('stack values')
       c['stack'] = Array.new(n) { value }
@@ -675,11 +690,15 @@ module CheckpointImage
       pc = r.u32
       f['pc'] = pc == NONE32 ? nil : pc
       f['argc'] = r.u8
-      f['kwargc'] = r.u8
+      f['keywords'] = r.u8 == 1
       f['cci'] = r.u8
-      f['visibility'] = visibility_flags(r.u8)
+      vis = r.u8
+      f['visibility'] = visibility_flags(vis & 0xf)
+      f['given_class'] = vis & 0x10 == 0x10
+      f['given'] = r.u8
       f['block'] = obj_ref(PROCS)
       f['env'] = env_link('frame environment')
+      f['special_variables'] = obj_ref(%w(special_variables env))
       f
     end
 
@@ -736,6 +755,12 @@ module CheckpointImage
           w['ticks_left'] = has == 1 ? rem : nil
           w
         end
+      t['parked'] = ctx_ref
+      at = r.pos
+      rm = r.u8
+      t['raise_mode'] = RAISE_MODES[rm] || r.fail!("unknown raise mode #{rm}", at)
+      t['raise_woken'] = r.u8 == 1
+      t['raise'] = value
       t
     end
 

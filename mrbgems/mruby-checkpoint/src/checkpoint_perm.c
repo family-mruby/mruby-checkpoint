@@ -225,6 +225,9 @@ val_bits(uint64_t h, mrb_value v)
     return fnv_u64(h, (uint64_t)mrb_integer(v));
   case MRB_TT_FLOAT: {
     double d = mrb_float(v); uint64_t u; memcpy(&u, &d, 8);
+    /* a NaN's payload is a count of the NaNs made (mruby f601369b9): one
+       digest for them all */
+    if (d != d) u = UINT64_C(0x7ff8000000000000);
     return fnv_u64(h, u);
   }
   case MRB_TT_SYMBOL:
@@ -492,11 +495,11 @@ typedef struct {
                                            snapshots are not in name order (else a search) */
   struct RBasic **xobj; uint32_t nxobj, capxobj;   /* snapshots of the state's own */
   /* the named objects whose contents are named by a path at the end, in
-     the order named (name_reached), and two whose contents are not the
-     program's: the hidden Array that keeps the baseline alive, the C side's
-     GC roots */
+     the order named (name_reached), and the one whose contents are not the
+     program's: the hidden Array that keeps the baseline alive (the C side's
+     GC roots are in a table of the GC no walk reaches, mruby f601369b9) */
   struct { struct RBasic *o; uint32_t name; } *q; uint32_t nq, capq;
-  const void *noseed[2];
+  const void *noseed;
   pset leaves;                /* Strings seen once as an element or a value */
   uint32_t ndiff;                       /* table snapshots this state sees otherwise */
 } pbuild;
@@ -917,7 +920,7 @@ seed(pbuild *B, struct RBasic *o, uint32_t name)
   default:
     break;
   }
-  if ((const void*)o == B->noseed[0] || (const void*)o == B->noseed[1]) return;
+  if ((const void*)o == B->noseed) return;
   if (B->nq == B->capq) {
     B->capq = B->capq ? B->capq * 2 : 256;
     B->q = mrb_realloc(B->mrb, B->q, sizeof(B->q[0]) * B->capq);
@@ -954,9 +957,9 @@ snap_object(pbuild *B, struct RBasic *o)
 {
   int kind = checkpoint_snap_kind(o->tt);
   if (!kind) return;
-  /* the hidden Array that keeps the baseline, the C side's GC roots: not
-     the program's (the dump does not look at them) */
-  if ((const void*)o == B->noseed[0] || (const void*)o == B->noseed[1]) return;
+  /* the hidden Array that keeps the baseline: not the program's (the dump
+     does not look at it) */
+  if ((const void*)o == B->noseed) return;
   if (B->T) {
     tsnap(B, o);
     return;
@@ -2045,16 +2048,11 @@ build_perm(mrb_state *mrb, checkpoint_state *g, pbuild *B)
       mrb_free(mrb, h.a);
       mrb_obj_ptr(keep)->c = NULL;   /* hidden from ObjectSpace, like the GC roots */
       P->keep = mrb_ary_ptr(keep);
-      B->noseed[0] = P->keep;
+      B->noseed = P->keep;
       struct RClass *ck = mrb_module_get(mrb, "Checkpoint");
       mrb_obj_iv_set(mrb, (struct RObject*)ck, mrb_intern_lit(mrb, "__checkpoint_keep__"), keep);
       mrb_gc_arena_restore(mrb, ai);
     }
-  }
-
-  {
-    mrb_value roots = mrb_gv_get(mrb, mrb_intern_lit(mrb, "_gc_root_"));
-    if (!mrb_immediate_p(roots)) B->noseed[1] = mrb_ptr(roots);
   }
 
   /* C functions the core puts in closures */
