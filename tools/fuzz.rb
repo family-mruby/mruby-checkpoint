@@ -234,6 +234,13 @@ end
 
 # ---- one file ----
 
+# Test files that never end on a clock that stands still while a Task
+# computes (the virtual clock moves only when the scheduler is idle): they
+# wait for a timeslice to end a Task that only computes (mruby f601369b9's
+# Task#raise and preemption tests). Their runs tick it every N instructions,
+# as --quantum N does for every file, the reference run alike.
+NEEDS_CLOCK = { 'mruby-task/task.rb' => 2000 }.freeze
+
 def run_file(gem, file, opts, excl)
   name = label(gem, file)
   res = { name: name, gem: gem, file: file, runs: [], counts: Hash.new(0), mismatches: [],
@@ -241,7 +248,9 @@ def run_file(gem, file, opts, excl)
   Dir.mktmpdir('ckfuzz') do |dir|
     common = ['--gem', gem, '--tmp', dir]
     common << '--as-task' if opts[:as_task]
-    common += ['--quantum', opts[:quantum].to_s] if opts[:quantum].to_i > 0
+    quantum = opts[:quantum].to_i
+    quantum = NEEDS_CLOCK[name] if quantum.zero? && NEEDS_CLOCK[name]
+    common += ['--quantum', quantum.to_s] if quantum > 0
     log = File.join(dir, 'ref.log')
     ref, err, st = run('64', ['--ref', *common, '--assert', ASSERT, file], log, opts[:timeout])
     _, ends, = parse_log(log)
