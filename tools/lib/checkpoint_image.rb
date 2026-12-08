@@ -551,8 +551,8 @@ module CheckpointImage
         o['numerator'] = r.text
         o['denominator'] = r.text
       when 20
-        o['real'] = CheckpointImage.json_float(r.f64)
-        o['imaginary'] = CheckpointImage.json_float(r.f64)
+        o['real'] = value
+        o['imaginary'] = value
       when 21
         at = r.pos
         t = r.u8

@@ -703,11 +703,12 @@ w_object(dumper *d, uint32_t id)
     mrb_value re = mrb_funcall_argv(mrb, mrb_obj_value(o), mrb_intern_lit(mrb, "real"), 0, NULL);
     mrb_value im = mrb_funcall_argv(mrb, mrb_obj_value(o), mrb_intern_lit(mrb, "imaginary"), 0, NULL);
     HEADER(GK_COMPLEX);
-    double fr = mrb_float_p(re) ? mrb_float(re) : (double)mrb_as_int(mrb, re);
-    double fi = mrb_float_p(im) ? mrb_float(im) : (double)mrb_as_int(mrb, im);
-    uint64_t u;
-    memcpy(&u, &fr, 8); gb_u64(mrb, b, u);
-    memcpy(&u, &fi, 8); gb_u64(mrb, b, u);
+    /* v2: the parts as values: mruby f601369b9 keeps an Integer, Rational
+       or bigint part exact (only two Floats are held as floats) */
+    snprintf(label, sizeof(label), "real part of #%u", id);
+    w_value(d, b, re, label);
+    snprintf(label, sizeof(label), "imaginary part of #%u", id);
+    w_value(d, b, im, label);
     break;
   }
 

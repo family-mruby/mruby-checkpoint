@@ -139,7 +139,7 @@ permanent (`permanent`、`permanent_proc`) 以外は、続けて `class` (クラ
 | `struct` | `items`、`ivars` |
 | `set` | `uninitialized`、`items`、`ivars` |
 | `rational` | `numerator`、`denominator` (10 進の文字列) |
-| `complex` | `real`、`imaginary` (`{"float": …}`) |
+| `complex` | `real`、`imaginary` (値) |
 | `break` | `tag` (`break`・`jump`・`stop`)、`frame`、`value` |
 | `random` | `state` (16 進)、`seed`、`ivars` |
 | `origin` | `superclass`、`has_methods`、`methods` |

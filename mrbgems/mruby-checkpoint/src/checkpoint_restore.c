@@ -39,6 +39,7 @@
 typedef struct { struct RBasic *h; mrb_value k, v; uint8_t set; } hent;
 typedef struct { struct REnv *e; uint32_t ctx, off; } senv;
 typedef struct { struct RFiber *f; uint32_t ctx; } sfib;
+typedef struct { uint32_t id; const uint8_t *at; } cplx;   /* a Complex and where its parts are */
 
 /* a context as read, before it is put in place */
 typedef struct {
@@ -93,6 +94,7 @@ typedef struct {
   struct RBasic **fl; size_t nfl, capfl;      /* permanent Hashes frozen after their entries */
   /* v1 */
   sfib *sfibs; size_t nsfib, capsfib;         /* Fiber objects and their contexts */
+  cplx *cplx; size_t ncplx, capcplx;          /* v2: Complex objects, made after the first pass */
   uint32_t *task_of_obj;                      /* object -> its Task record (Task objects) */
   const mrb_data_type *task_type;             /* mruby-task's (static there; probed) */
   rctx *ctxs; uint32_t nctx;
@@ -951,17 +953,21 @@ r_object(reader *r, uint32_t id)
   }
 
   case GK_COMPLEX: {
-    uint64_t ur = r_u64(r), ui = r_u64(r);
-    if (!r->fill && !r->failed) {
-      double fr, fi;
-      memcpy(&fr, &ur, 8); memcpy(&fi, &ui, 8);
+    /* the parts may be objects (a Rational, a bigint) made in this pass:
+       the Complex is made once they all are (make_complexes) */
+    if (!r->fill) {
 #ifdef MRB_USE_COMPLEX
-      r->objs[id - 1] = mrb_basic_ptr(mrb_complex_new(mrb, (mrb_float)fr, (mrb_float)fi));
+      if (r->ncplx == r->capcplx) {
+        r->capcplx = r->capcplx ? r->capcplx * 2 : 8;
+        r->cplx = (cplx*)ck_realloc(r->G, r->cplx, sizeof(cplx) * r->capcplx);
+      }
+      r->cplx[r->ncplx].id = id; r->cplx[r->ncplx].at = r->p; r->ncplx++;
 #else
-      (void)fr; (void)fi;
       rfail(r, "this build has no Complex");
 #endif
     }
+    r_value(r);
+    r_value(r);
     break;
   }
 
@@ -1064,6 +1070,33 @@ r_object(reader *r, uint32_t id)
   }
 }
 
+/* the Complex objects, from their parts (the objects among them are made) */
+static void
+make_complexes(reader *r)
+{
+#ifdef MRB_USE_COMPLEX
+  const uint8_t *keep = r->p;
+  r->fill = 1;   /* the parts' references resolve now */
+  for (size_t i = 0; i < r->ncplx && !r->failed; i++) {
+    r->p = r->cplx[i].at;
+    mrb_value re = r_value(r);
+    mrb_value im = r_value(r);
+    if (r->failed) break;
+    if (!mrb_float_p(re) && !mrb_integer_p(re) && mrb_type(re) != MRB_TT_RATIONAL && mrb_type(re) != MRB_TT_BIGINT) {
+      rfail(r, "Complex #%u has a part that is not a number", r->cplx[i].id); break;
+    }
+    if (!mrb_float_p(im) && !mrb_integer_p(im) && mrb_type(im) != MRB_TT_RATIONAL && mrb_type(im) != MRB_TT_BIGINT) {
+      rfail(r, "Complex #%u has a part that is not a number", r->cplx[i].id); break;
+    }
+    r->objs[r->cplx[i].id - 1] = mrb_basic_ptr(mrb_complex_new_value(r->mrb, re, im));
+  }
+  r->fill = 0;
+  r->p = keep;
+#else
+  (void)r;
+#endif
+}
+
 static void
 r_objects(reader *r)
 {
@@ -1075,6 +1108,8 @@ r_objects(reader *r)
   const uint8_t *start = r->p;
   r->fill = 0;
   for (uint32_t i = 1; i <= r->nobj && !r->failed; i++) r_object(r, i);
+  if (r->failed) return;
+  make_complexes(r);
   if (r->failed) return;
   r->p = start;
   r->fill = 1;
@@ -1116,7 +1151,12 @@ r_patches(reader *r)
     case GP_SUPER_SET: {
       struct RClass *c = (struct RClass*)r_obj(r);
       struct RClass *s = (struct RClass*)r_obj(r);
-      if (!r->failed) c->super = s;
+      if (!r->failed) {
+        c->super = s;
+        /* a permanent class may be black already (an incremental cycle
+           under way, or old in generational mode) */
+        if (s) mrb_field_write_barrier(mrb, (struct RBasic*)c, (struct RBasic*)s);
+      }
       break;
     }
     case GP_GV_SET: {
@@ -1518,7 +1558,15 @@ r_vm(reader *r)
       }
       continue;
     }
-    size_t size = (size_t)x->nvals + 128;
+    /* room for every frame's registers: a caller may use more of them above
+       the frame it called than the top frame's window reaches (the writer
+       carries the stack up to the top frame's window only) */
+    size_t size = (size_t)x->nvals;
+    for (uint32_t k = 0; k < x->nframes; k++) {
+      size_t need = (size_t)x->offs[k] + (size_t)mrb_ci_nregs(&x->frames[k]);
+      if (need > size) size = need;
+    }
+    size += 128;
     size_t cisize = (size_t)x->nframes + 16;
     if (i == 0) {
       /* the frames are new: so are their special variables (made again below) */
@@ -1912,6 +1960,7 @@ reader_free(reader *r)
   ck_free(r->G, r->pre);
   ck_free(r->G, r->fl);
   ck_free(r->G, r->sfibs);
+  ck_free(r->G, r->cplx);
   ck_free(r->G, r->task_of_obj);
   for (uint32_t i = 0; r->ctxs && i < r->nctx; i++) {
     ck_free(r->G, r->ctxs[i].vals);

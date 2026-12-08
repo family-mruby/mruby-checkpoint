@@ -196,7 +196,7 @@ FNV-1a 64 bit (初期値 `0xcbf29ce484222325`、乗数 `0x100000001b3`、1 バ�
 | 17 | Struct | `u32` 個数 + 各 `値` (メンバの値。メンバの名前はクラスの側にある) + ivar の並び |
 | 18 | Set | `u32` 個数 (`0xffffffff` は Set.allocate のまま初期化されていない) + 各 `値` (要素) + ivar の並び |
 | 19 | Rational | `str` 分子 (10 進) + `str` 分母 (10 進) |
-| 20 | Complex | `u64` 実部 + `u64` 虚部 (IEEE 754 倍精度のビット列) |
+| 20 | Complex | `値` 実部 + `値` 虚部 (版 2。Integer・Float・Rational・多倍長整数。版 1 は倍精度 2 つだった) |
 | 21 | break (ensure 節を通る break・return・jump の途中の内部オブジェクト。レジスタにだけ現れる) | `u8` 種類 (0 = break、1 = jump、2 = stop) + `u32` 行き先のフレームの番号 (そのコンテキストのフレームの添字) + `値` |
 | 23 | Random (mruby-random) | `u64` PCG の状態 + `u32` 最後のシード + ivar の並び |
 | 24 | 前置きされたクラスの origin | (共通ヘッダのクラスは、そのクラス自身) `ref` スーパークラス + `u8` メソッド表があれば 1 + `u32` メソッドの数 + 各メソッド |
@@ -646,7 +646,7 @@ mruby f601369b9 (picoruby 39c6c132984c、Family mruby の追従 Y2b) に合わ�
 | Hash | bit0-1 | bit2 = `compare_by_identity` |
 | Proc のフラグ | bit0-2 | bit3 = cref、bit4 = 与えられたクラス |
 | Env のフラグ | bit0-3 | bit4 = 与えられたクラス、bit5 = 特殊変数の欄 (切り離し済みの Env の値の後に 1 つ) |
-| オブジェクトの種類 | 1〜27 | 28 = 特殊変数の入れ物 |
+| オブジェクトの種類 | 1〜27 | 28 = 特殊変数の入れ物。Complex (20) の部分を倍精度から `値` に (mruby が Integer・Rational の部分をそのまま持つようになった) |
 | コンテキスト | | `u16` 呼び出しの深さの起点 |
 | フレーム | キーワード引数の数 (`nk`) | キーワード引数の有無 (`kw`)、`given`、特殊変数の `ref`。可視性の bit4 |
 | Task | | 止まった Fiber (`parked`)、`Task#raise` の届け方・起こされたか・届いていない例外 |

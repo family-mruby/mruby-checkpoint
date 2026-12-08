@@ -246,7 +246,7 @@ module CheckpointImage
       when 'struct' then "#<struct #{cname(o)}>"
       when 'set' then o['uninitialized'] ? 'Set (not initialized)' : (inline(o['items'], 'Set{', '}') || "Set(#{o['items'].size})")
       when 'rational' then "(#{o['numerator']}/#{o['denominator']})"
-      when 'complex' then "(#{CheckpointImage.float_text(o['real'])}+#{CheckpointImage.float_text(o['imaginary'])}i)"
+      when 'complex' then "(#{CheckpointImage.value_text(@doc, o['real'])}+#{CheckpointImage.value_text(@doc, o['imaginary'])}i)"
       when 'break' then "#{o['tag']} to frame #{o['frame']}"
       when 'random' then "#<#{cname(o)}>"
       when 'task'
@@ -521,6 +521,9 @@ module CheckpointImage
       when 'special_variables' then o['slots'].each_with_index { |v, i| push_value(out, %w($_ $~)[i] || "[#{i}]", v) }
       when 'data' then iv.(o['ivars'])
       when 'break' then push_value(out, 'value', o['value'])
+      when 'complex'
+        push_value(out, 'real', o['real'])
+        push_value(out, 'imaginary', o['imaginary'])
       when 'task'
         iv.(o['ivars'])
         t = o['task'] && @tasks[o['task'] - 1]

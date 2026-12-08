@@ -48,7 +48,7 @@ module CheckpointSchema
     'bigint' => HEAD.merge('negative' => :bool, 'hex' => String, 'value' => String),
     'set' => HEAD.merge('uninitialized' => :bool, 'items?' => ARR.(:value), 'ivars' => IVARS),
     'rational' => HEAD.merge('numerator' => String, 'denominator' => String),
-    'complex' => HEAD.merge('real' => FLOAT, 'imaginary' => FLOAT),
+    'complex' => HEAD.merge('real' => :value, 'imaginary' => :value),
     'break' => HEAD.merge('tag' => [:enum, 'break', 'jump', 'stop'], 'frame' => Integer, 'value' => :value),
     'random' => HEAD.merge('state' => String, 'seed' => Integer, 'ivars' => IVARS),
     'origin' => HEAD.merge('superclass' => REF, 'has_methods' => :bool, 'methods' => ARR.(METHOD)),
