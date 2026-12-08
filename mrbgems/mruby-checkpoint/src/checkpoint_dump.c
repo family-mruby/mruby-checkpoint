@@ -1355,7 +1355,11 @@ w_context(dumper *d, uint32_t id)
     gb_u32(mrb, b, (uint32_t)(ci->stack - c->stbase));
     gb_u32(mrb, b, (ci->pc && p && !MRB_PROC_CFUNC_P(p)) ? (uint32_t)(ci->pc - p->body.irep->iseq) : UINT32_MAX);
     gb_u8(mrb, b, ci->n);
-    gb_u8(mrb, b, ci->nk);
+    /* mruby f601369b9: the keyword count nk:4 became the flag kw:1 (and
+       ci->given was added). Only the flag is written here, in the byte the
+       count had; the image format is to be revised with the rest of the new
+       mrb_callinfo (Family mruby's doc/picoruby_sync, Y2b). */
+    gb_u8(mrb, b, ci->kw);
     gb_u8(mrb, b, ci->cci);
     gb_u8(mrb, b, ci->vis);
     snprintf(label, sizeof(label), "block of frame %u of context %u", k, id);
@@ -1576,13 +1580,13 @@ w_debug_irep(dumper *d, gbuf *b, uint32_t id)
     /* count, then the entries */
     const uint8_t *p = f->lines.packed_map, *pend = p + f->line_entry_count;
     uint32_t n = 0;
-    while (p < pend) { mrb_packed_int_decode(p, &p); mrb_packed_int_decode(p, &p); n++; }
+    while (p < pend) { mrb_packed_int_decode(p, pend, &p); mrb_packed_int_decode(p, pend, &p); n++; }
     gb_u32(mrb, b, n);
     p = f->lines.packed_map;
     uint32_t pos = 0, line = 0;
     while (p < pend) {
-      pos += mrb_packed_int_decode(p, &p);
-      line += mrb_packed_int_decode(p, &p);
+      pos += mrb_packed_int_decode(p, pend, &p);
+      line += mrb_packed_int_decode(p, pend, &p);
       gb_u32(mrb, b, pos);
       gb_u32(mrb, b, line);
     }

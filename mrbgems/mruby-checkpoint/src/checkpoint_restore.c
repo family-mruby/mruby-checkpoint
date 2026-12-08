@@ -577,7 +577,7 @@ r_object(reader *r, uint32_t id)
     uint32_t len; const uint8_t *s = r_str(r, &len);
     if (!r->fill) {
       mrb_value str = mrb_str_new(mrb, (const char*)s, len);
-      if (kind == GK_BSTRING) mrb_str_ptr(str)->flags |= MRB_STR_BINARY;
+      if (kind == GK_BSTRING) RSTR_ENCODING_SET(mrb_str_ptr(str), MRB_STR_ENCODING_BINARY);
       r->objs[id - 1] = mrb_basic_ptr(str);
     }
     break;
@@ -1188,7 +1188,7 @@ r_frame(reader *r, rctx *x, uint32_t cid, uint32_t k)
   uint32_t off = r_u32(r);
   uint32_t pc = r_u32(r);
   ci->n = r_u8(r) & 0xf;
-  ci->nk = r_u8(r) & 0xf;
+  ci->kw = r_u8(r) & 0x1;  /* mruby f601369b9: kw:1 (was nk:4), see checkpoint_dump.c */
   ci->cci = r_u8(r);
   ci->vis = r_u8(r);
   ci->blk = (struct RProc*)r_obj(r);
@@ -1638,6 +1638,78 @@ check_foreign_sends(reader *r)
   ck_free(r->G, want);
 }
 
+/* mruby f601369b9 removed its debug info builder (ecb5c3c2b: no caller left
+   in mruby itself). Restoring an image rebuilds an irep's line table, so the
+   two functions are kept here as they were (the reader side, which the
+   backtraces use, is still mruby's). */
+static mrb_irep_debug_info*
+ck_debug_info_alloc(mrb_state *mrb, mrb_irep *irep)
+{
+  static const mrb_irep_debug_info initial = { 0, 0, NULL };
+
+  mrb_assert(!irep->debug_info);
+  mrb_irep_debug_info *ret = (mrb_irep_debug_info*)mrb_malloc(mrb, sizeof(*ret));
+  *ret = initial;
+  irep->debug_info = ret;
+  return ret;
+}
+
+static mrb_irep_debug_info_file*
+ck_debug_info_append_file(mrb_state *mrb, mrb_irep_debug_info *d,
+                          const char *filename, uint16_t *lines,
+                          uint32_t start_pos, uint32_t end_pos)
+{
+  if (!d) return NULL;
+  if (start_pos == end_pos) return NULL;
+
+  mrb_assert(filename);
+  mrb_assert(lines);
+
+  if (d->flen > 0) {
+    const char *fn = mrb_sym_name_len(mrb, d->files[d->flen - 1]->filename_sym, NULL);
+    if (strcmp(filename, fn) == 0)
+      return NULL;
+  }
+
+  mrb_irep_debug_info_file *f = (mrb_irep_debug_info_file*)mrb_malloc(mrb, sizeof(*f));
+  d->files = (mrb_irep_debug_info_file**)mrb_realloc(mrb, d->files, sizeof(mrb_irep_debug_info_file*) * (d->flen + 1));
+  d->files[d->flen++] = f;
+
+  uint32_t file_pc_count = end_pos - start_pos;
+  f->start_pos = start_pos;
+  d->pc_count = end_pos;
+
+  size_t fn_len = strlen(filename);
+  f->filename_sym = mrb_intern(mrb, filename, fn_len);
+  f->line_type = mrb_debug_line_packed_map;
+  f->lines.ptr = NULL;
+
+  uint16_t prev_line = 0;
+  uint32_t prev_pc = 0;
+  size_t packed_size = 0;
+  uint8_t *p;
+
+  for (uint32_t i = 0; i < file_pc_count; i++) {
+    if (lines[start_pos + i] == prev_line) continue;
+    packed_size += mrb_packed_int_len(start_pos+i-prev_pc);
+    prev_pc = start_pos+i;
+    packed_size += mrb_packed_int_len(lines[start_pos+i]-prev_line);
+    prev_line = lines[start_pos + i];
+  }
+  f->lines.packed_map = p = (uint8_t*)mrb_malloc(mrb, packed_size);
+  prev_line = 0; prev_pc = 0;
+  for (uint32_t i = 0; i < file_pc_count; i++) {
+    if (lines[start_pos + i] == prev_line) continue;
+    p += mrb_packed_int_encode(start_pos+i-prev_pc, p);
+    prev_pc = start_pos + i;
+    p += mrb_packed_int_encode(lines[start_pos + i]-prev_line, p);
+    prev_line = lines[start_pos + i];
+  }
+  f->line_entry_count = (uint32_t)packed_size;
+
+  return f;
+}
+
 static void
 r_debug(reader *r)
 {
@@ -1653,7 +1725,7 @@ r_debug(reader *r)
     mrb_irep_debug_info *di = NULL;
     if (use) {
       lines = (uint16_t*)ck_calloc(r->G, irep->ilen + 1, sizeof(uint16_t));
-      di = mrb_debug_info_alloc(mrb, irep);
+      di = ck_debug_info_alloc(mrb, irep);
     }
     for (uint16_t k = 0; k < nf && !r->failed; k++) {
       uint32_t flen; const uint8_t *fn = r_str(r, &flen);
@@ -1671,7 +1743,7 @@ r_debug(reader *r)
       if (use && !r->failed) {
         for (; pos < end && pos <= irep->ilen; pos++) lines[pos] = (uint16_t)line;
         if (end > irep->ilen + 1) end = irep->ilen + 1;
-        if (start < end) mrb_debug_info_append_file(mrb, di, name, lines, start, end);
+        if (start < end) ck_debug_info_append_file(mrb, di, name, lines, start, end);
       }
     }
     ck_free(r->G, lines);
